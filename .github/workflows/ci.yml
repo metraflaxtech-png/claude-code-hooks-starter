@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]" pytest
+      - name: Tests
+        run: python -m pytest
+      - name: Install into a demo project, feed each hook an event, uninstall
+        shell: bash
+        run: |
+          demo="$RUNNER_TEMP/demo"; mkdir -p "$demo/tests"; cd "$demo"
+          printf 'from app import add\n\ndef test_add():\n    assert add(1, 2) == 4\n' > tests/test_app.py
+          export CLAUDE_PROJECT_DIR="$demo"
+          claude-code-hooks-starter list
+          claude-code-hooks-starter init --dry-run
+          test ! -e .claude/settings.json
+          claude-code-hooks-starter init
+          claude-code-hooks-starter init   # idempotent
+          python - <<'PY'
+          import json
+          s = json.load(open(".claude/settings.json"))
+          assert set(s["hooks"]) == {"PreToolUse", "PostToolUse", "Stop"}, s
+          cmds = [h["command"] for groups in s["hooks"].values() for g in groups for h in g["hooks"]]
+          assert len(cmds) == 3, cmds
+          PY
+          out=$(echo '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":".env"}}' | python .claude/hooks/protect_secrets.py)
+          echo "$out"; echo "$out" | grep -q '"permissionDecision": "deny"'
+          out=$(echo '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"src/app.py"}}' | python .claude/hooks/protect_secrets.py)
+          test -z "$out"
+          out=$(echo '{"hook_event_name":"Stop","stop_hook_active":false}' | python .claude/hooks/tests_on_stop.py)
+          echo "$out"; echo "$out" | grep -q '"decision": "block"'
+          out=$(echo '{"hook_event_name":"Stop","stop_hook_active":true}' | python .claude/hooks/tests_on_stop.py)
+          test -z "$out"
+          claude-code-hooks-starter uninstall
+          python -c "import json; assert json.load(open('.claude/settings.json')) == {}, 'settings not cleaned'"
