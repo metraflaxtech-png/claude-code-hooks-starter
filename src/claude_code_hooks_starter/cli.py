@@ -1,12 +1,87 @@
-"""Command-line interface: init, list, show, uninstall."""
+"""Command-line interface: init, list, show, check, uninstall."""
 import argparse
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 
 from . import __version__
 from .catalog import HOOKS
-from .settings import SettingsError, dumps, install, uninstall
+from .settings import SettingsError, dumps, install, uninstall, load_settings, script_text
+
+
+def check(project_dir):
+    try:
+        settings = load_settings(os.path.join(project_dir, ".claude", "settings.json"))
+    except SettingsError as exc:
+        print("FAIL settings: %s" % exc)
+        return 1
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        print('FAIL settings: "hooks" must be an object')
+        return 1
+    failed = False
+    for name, spec in HOOKS.items():
+        script = Path(project_dir, ".claude", "hooks", spec["script"])
+        commands = []
+        groups = hooks.get(spec["event"], [])
+        if isinstance(groups, list):
+            for group in groups:
+                if not isinstance(group, dict) or group.get("matcher") != spec["matcher"]:
+                    continue
+                entries = group.get("hooks", [])
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict) or entry.get("type") != "command":
+                        continue
+                    command = entry.get("command")
+                    if not isinstance(command, str):
+                        continue
+                    try:
+                        parts = shlex.split(command, posix=os.name != "nt")
+                        if os.name == "nt":
+                            parts = [part.strip('"') for part in parts]
+                    except ValueError:
+                        continue
+                    if len(parts) == 2 and parts[1] in (
+                            "${CLAUDE_PROJECT_DIR}/.claude/hooks/" + spec["script"], str(script)):
+                        commands.append(parts[0])
+        problems = []
+        if not commands:
+            problems.append("missing registration under %s" % spec["event"])
+        try:
+            current = script.read_text(encoding="utf-8") == script_text(spec["script"])
+            if not current:
+                problems.append("outdated script")
+        except (OSError, UnicodeError) as exc:
+            current = False
+            problems.append("cannot read script: %s" % exc)
+        for python in commands:
+            executable = shutil.which(python)
+            if not executable:
+                problems.append("interpreter not found: %s" % python)
+                continue
+            # Only smoke-test packaged code; an outdated script may have arbitrary side effects.
+            if current:
+                event = {"hook_event_name": spec["event"], "tool_name": "Edit",
+                         "tool_input": {}, "stop_hook_active": True}
+                try:
+                    result = subprocess.run(
+                        [executable, str(script)], input=json.dumps(event),
+                        capture_output=True, text=True, timeout=10, cwd=project_dir,
+                        env=dict(os.environ, CLAUDE_PROJECT_DIR=project_dir))
+                    if result.returncode:
+                        problems.append("sample event exited %s" % result.returncode)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    problems.append("sample event failed: %s" % exc)
+        failed = failed or bool(problems)
+        print("%s %s: %s" % ("FAIL" if problems else "OK", name,
+                                "; ".join(problems) if problems else "installed and healthy"))
+    return int(failed)
 
 
 def parse_names(value):
@@ -45,6 +120,8 @@ def build_parser():
     u.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("list", help="list the available hooks")
+    c = sub.add_parser("check", help="validate installed hook scripts and settings")
+    c.add_argument("--dir", default=".", help="project directory (default: current directory)")
     return p
 
 
@@ -69,6 +146,8 @@ def main(argv=None):
         print("error: %s is not a directory" % project_dir, file=sys.stderr)
         return 2
     try:
+        if args.cmd == "check":
+            return check(project_dir)
         if args.cmd == "init":
             actions, settings = install(project_dir, args.hooks, args.python, args.dry_run)
             for a in actions:
