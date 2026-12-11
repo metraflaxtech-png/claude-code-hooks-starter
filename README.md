@@ -15,9 +15,8 @@ Claude Code [hooks](https://code.claude.com/docs/en/hooks) run your own scripts 
 ## Quick start (under a minute)
 
 ```bash
-pipx install claude-code-hooks-starter
-# or run it once without installing: uvx claude-code-hooks-starter init
-# or the latest main: pipx install git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git
+pipx install git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git
+# or: uvx --from git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git claude-code-hooks-starter init
 
 cd your-project
 claude-code-hooks-starter init
