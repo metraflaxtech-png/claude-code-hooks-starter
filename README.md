@@ -10,11 +10,14 @@
 
 Claude Code [hooks](https://code.claude.com/docs/en/hooks) run your own scripts at fixed points in a session. Writing them from scratch means getting the event JSON, exit codes, and loop-safety flags right. This project ships three small hooks that are tested against the documented hook protocol, plus a CLI that copies them into `.claude/hooks/` and adds them to `.claude/settings.json` without touching the settings you already have.
 
+<!-- Demo GIF goes here once recorded: ![protect-secrets blocking an edit to .env](docs/demo.gif) -->
+
 ## Quick start (under a minute)
 
 ```bash
-pipx install git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git
-# or: uvx --from git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git claude-code-hooks-starter init
+pipx install claude-code-hooks-starter
+# or run it once without installing: uvx claude-code-hooks-starter init
+# or the latest main: pipx install git+https://github.com/metraflaxtech-png/claude-code-hooks-starter.git
 
 cd your-project
 claude-code-hooks-starter init
