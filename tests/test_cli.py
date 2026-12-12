@@ -1,5 +1,9 @@
 import json
 import os
+import sys
+import subprocess
+
+import pytest
 
 from claude_code_hooks_starter.cli import main
 
@@ -89,3 +93,45 @@ def test_list_and_show(capsys):
     assert main(["show", "--hooks", "auto-format", "--python", "python3"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert list(data["hooks"]) == ["PostToolUse"]
+
+
+def test_check_healthy_install(tmp_path, capsys):
+    main(["init", "--dir", str(tmp_path), "--python", '"%s"' % sys.executable])
+    capsys.readouterr()
+    before = settings(tmp_path)
+    assert main(["check", "--dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.count("OK ") == 3
+    assert settings(tmp_path) == before
+
+
+@pytest.mark.parametrize("problem", ["missing", "outdated", "event", "python", "invalid"])
+def test_check_reports_broken_install(tmp_path, capsys, problem):
+    main(["init", "--dir", str(tmp_path), "--python", '"%s"' % sys.executable])
+    path = tmp_path / ".claude" / "settings.json"
+    data = settings(tmp_path)
+    script = tmp_path / ".claude" / "hooks" / "protect_secrets.py"
+    if problem == "missing":
+        script.unlink()
+    elif problem == "outdated":
+        script.write_text("raise RuntimeError('must not run outdated code')")
+    elif problem == "event":
+        data["hooks"]["Other"] = data["hooks"].pop("PreToolUse")
+    elif problem == "python":
+        data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+            'missing-python-for-test "${CLAUDE_PROJECT_DIR}/.claude/hooks/protect_secrets.py"')
+    path.write_text("{ broken" if problem == "invalid" else json.dumps(data))
+    capsys.readouterr()
+    assert main(["check", "--dir", str(tmp_path)]) == 1
+    assert "FAIL" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_check_reports_sample_failure(tmp_path, capsys, monkeypatch, failure):
+    main(["init", "--dir", str(tmp_path), "--python", '"%s"' % sys.executable])
+    def run(command, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 10)
+        return subprocess.CompletedProcess(command, 1)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert main(["check", "--dir", str(tmp_path)]) == 1
+    assert "sample event" in capsys.readouterr().out
