@@ -18,14 +18,18 @@ interpreter running this hook, then python3/python on PATH. If none can, pytest 
 Override the command in .claude/hooks/hooks-starter.json: {"test_command": ["make", "test"]}.
 Only Python's standard library is used (Python 3.9+).
 """
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 MAX_OUTPUT = 6000
 DEFAULT_TIMEOUT = 240
+MAX_HASH_FILE_BYTES = 16 * 1024 * 1024
 
 
 def _config(project_dir):
@@ -161,6 +165,138 @@ def block(reason):
     json.dump({"decision": "block", "reason": reason}, sys.stdout)
 
 
+def _git_output(args, cwd, timeout=15):
+    try:
+        proc = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _hash_path(hasher, path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        hasher.update(b"missing")
+        return
+    hasher.update(("%d:%d:" % (st.st_mode, st.st_size)).encode("ascii"))
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            hasher.update(b"link:" + os.fsencode(os.readlink(path)))
+        except OSError:
+            hasher.update(b"link:err")
+    elif stat.S_ISREG(st.st_mode):
+        if st.st_size <= MAX_HASH_FILE_BYTES:
+            try:
+                with open(path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                return
+            except OSError:
+                pass
+        hasher.update(b"mtime:" + str(st.st_mtime_ns).encode("ascii"))
+    else:
+        hasher.update(b"mtime:" + str(st.st_mtime_ns).encode("ascii"))
+
+
+def project_fingerprint(project_dir):
+    """Return a cheap fingerprint for a git repo, or None if not a git repo."""
+    git = shutil.which("git")
+    if not git:
+        return None
+    top_raw = _git_output([git, "-C", project_dir, "rev-parse", "--show-toplevel"], project_dir)
+    if top_raw is None:
+        return None
+    toplevel = os.fsdecode(top_raw).rstrip("\r\n")
+    status_raw = _git_output([git, "-C", toplevel, "status", "--porcelain", "-z", "-uall"], toplevel)
+    if status_raw is None:
+        return None
+    head_raw = _git_output([git, "-C", toplevel, "rev-parse", "HEAD"], toplevel)
+    head = head_raw.strip() if head_raw is not None else b"unborn"
+
+    hasher = hashlib.sha256()
+    hasher.update(b"head:" + head + b"\0")
+    staged_raw = _git_output([git, "-C", toplevel, "diff", "--cached", "--raw", "-z"], toplevel)
+    if staged_raw is not None:
+        hasher.update(b"staged:" + staged_raw + b"\0")
+
+    tokens = status_raw.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        if not entry:
+            i += 1
+            continue
+        xy = entry[:2]
+        rel_bytes = entry[3:]
+        hasher.update(entry + b"\0")
+        _hash_path(hasher, os.path.join(toplevel, os.fsdecode(rel_bytes)))
+        if xy[:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+            if i + 1 < len(tokens):
+                hasher.update(tokens[i + 1] + b"\0")
+            i += 2
+        else:
+            i += 1
+    return hasher.hexdigest()
+
+
+def cache_path(project_dir):
+    key = hashlib.sha256(os.path.realpath(project_dir).encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return os.path.join(tempfile.gettempdir(), "claude-code-hooks-starter-stop-%s.json" % key)
+
+
+def _read_cache(path, fingerprint, cmd):
+    if not fingerprint:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("fingerprint") != fingerprint or data.get("cmd") != cmd:
+        return None
+    outcome = data.get("outcome")
+    if outcome == "pass":
+        return ("pass", "")
+    if outcome == "fail" and isinstance(data.get("reason"), str):
+        return ("fail", data["reason"])
+    return None
+
+
+def _write_cache(path, project_dir, fingerprint, cmd, outcome, reason=""):
+    if not fingerprint:
+        return
+    payload = {
+        "project_dir": os.path.realpath(project_dir),
+        "fingerprint": fingerprint,
+        "cmd": cmd,
+        "outcome": outcome,
+        "reason": reason,
+    }
+    tmp_path = None
+    try:
+        tmp_dir = os.path.dirname(path)
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".stop-cache-", suffix=".tmp", dir=tmp_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def main():
     try:
         event = json.load(sys.stdin)
@@ -177,6 +313,15 @@ def main():
     name, cmd = detect_command(project_dir, cfg)
     if not cmd:
         return 0
+    fingerprint = project_fingerprint(project_dir)
+    cpath = cache_path(project_dir) if fingerprint else None
+    if cpath:
+        cached = _read_cache(cpath, fingerprint, cmd)
+        if cached is not None:
+            outcome, reason = cached
+            if outcome == "fail":
+                block(reason)
+            return 0
     try:
         timeout = float(cfg.get("test_timeout_seconds") or DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
@@ -193,10 +338,18 @@ def main():
               % (name, int(timeout), shown, tail(out)))
         return 0
     if name == "pytest" and code == 5:  # no tests collected
+        if cpath:
+            _write_cache(cpath, project_dir, fingerprint, cmd, "pass")
         return 0
     if code != 0:
-        block("Tests are failing (%s, exit code %d, command: %s). Fix them before finishing.\n\n%s"
-              % (name, code, shown, tail(out)))
+        reason = ("Tests are failing (%s, exit code %d, command: %s). Fix them before finishing.\n\n%s"
+                  % (name, code, shown, tail(out)))
+        if cpath:
+            _write_cache(cpath, project_dir, fingerprint, cmd, "fail", reason)
+        block(reason)
+        return 0
+    if cpath:
+        _write_cache(cpath, project_dir, fingerprint, cmd, "pass")
     return 0
 
 
